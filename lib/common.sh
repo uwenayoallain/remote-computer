@@ -134,10 +134,10 @@ get_file_mode() {
         printf ''
         return 1
     fi
-    if stat -c '%a' "$target" >/dev/null 2>&1; then
-        stat -c '%a' "$target"
-    elif stat -f '%Lp' "$target" >/dev/null 2>&1; then
-        stat -f '%Lp' "$target"
+    if stat -L -c '%a' "$target" >/dev/null 2>&1; then
+        stat -L -c '%a' "$target"
+    elif stat -L -f '%Lp' "$target" >/dev/null 2>&1; then
+        stat -L -f '%Lp' "$target"
     else
         printf ''
         return 1
