@@ -1,0 +1,22 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "computer-redirect",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-24",
+  "workers_dev": false,
+  "routes": [
+    {
+      "pattern": "computer.example.com/*",
+      "zone_name": "example.com"
+    }
+  ],
+  "vars": {
+    "DEFAULT_TARGET_ORIGIN": "https://my-host.tailnet.ts.net"
+  },
+  "kv_namespaces": [
+    {
+      "binding": "REDIRECT_KV",
+      "id": "REPLACE_WITH_KV_NAMESPACE_ID"
+    }
+  ]
+}

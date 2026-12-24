@@ -1,0 +1,531 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Resolve symlinks portably (Linux + macOS) so ~/.local/bin/remote-computer finds its repo root.
+_src="${BASH_SOURCE[0]}"
+while [ -L "$_src" ]; do
+    _dir="$(cd -P "$(dirname "$_src")" && pwd)"
+    _target="$(readlink "$_src")"
+    case "$_target" in
+        /*) _src="$_target" ;;
+        *)  _src="$_dir/$_target" ;;
+    esac
+done
+BIN_DIR="$(cd -P "$(dirname "$_src")" && pwd)"
+REPO_DIR="$(cd -P "$BIN_DIR/.." && pwd)"
+unset _src _dir _target
+
+# shellcheck source=../lib/common.sh
+source "$REPO_DIR/lib/common.sh"
+
+DEFAULT_CONFIG_PATH="${REMOTE_COMPUTER_CONFIG:-$REPO_DIR/config.env}"
+
+usage() {
+    cat <<'EOF'
+Usage: remote-computer [--config <path>] <command> [options]
+
+Unified CLI for managing your remote computer over Tailscale (SSH, RDP, T3 Code).
+
+Commands:
+  init       Interactive wizard to create/update config.env (chmod 600)
+  host       Set up this machine as the main host (setup-host.sh)
+  client     Set up this machine as a client (setup-client.sh)
+  pair       Sync Cloudflare redirect (if configured) and run t3 pair --tailscale
+  sync       Sync this host's Tailscale HTTPS origin to Cloudflare KV
+  rdp        Launch Remote Desktop to the configured host
+  ssh        Connect via SSH (pass 'forward' for SSH_FORWARD_ALIAS)
+  web        Open the configured T3 Code HTTPS URL in your default browser
+  check      Run connectivity and security posture checks (--host or --client)
+  harden     Run host security hardening (SSH key-only + Tailscale bind + firewall)
+  update     Safely update this toolkit checkout (git pull --ff-only)
+  help       Show this help message
+
+Examples:
+  remote-computer init
+  remote-computer host --dry-run
+  remote-computer harden --dry-run
+  remote-computer client --copy-key
+  remote-computer check
+  remote-computer ssh
+  remote-computer ssh forward
+  remote-computer rdp
+  remote-computer web
+  remote-computer pair
+EOF
+}
+
+args_have_config() {
+    local a
+    for a in "$@"; do
+        if [ "$a" = "--config" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+prompt_value() {
+    local label="$1"
+    local default_val="$2"
+    local non_interactive="$3"
+    local reply=""
+
+    if [ "$non_interactive" = "true" ] || [ ! -t 0 ]; then
+        printf '%s' "$default_val"
+        return 0
+    fi
+
+    if [ -n "$default_val" ]; then
+        printf '%s [%s]: ' "$label" "$default_val" >&2
+    else
+        printf '%s: ' "$label" >&2
+    fi
+    IFS= read -r reply || true
+    if [ -z "$reply" ]; then
+        printf '%s' "$default_val"
+    else
+        printf '%s' "$reply"
+    fi
+}
+
+cmd_init() {
+    local config_path="$DEFAULT_CONFIG_PATH"
+    local non_interactive=false
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --config)
+                config_path="$2"
+                shift 2
+                ;;
+            --dry-run)
+                DRY_RUN=true
+                shift
+                ;;
+            --yes|--non-interactive)
+                non_interactive=true
+                shift
+                ;;
+            -h|--help)
+                cat <<'EOF'
+Usage: remote-computer init [--config <path>] [--yes] [--dry-run]
+
+Interactive wizard to create or update config.env with chmod 600 permissions.
+Never stores passwords or API tokens in config.env.
+EOF
+                return 0
+                ;;
+            *)
+                log_err "Unknown option for init: $1"
+                return 1
+                ;;
+        esac
+    done
+
+    # Defaults (preserve existing config.env values if present)
+    local cur_alias="main-pc"
+    local cur_display="MainPC"
+    local cur_addr=""
+    local cur_dns=""
+    local cur_ssh_user="${USER:-$(id -un)}"
+    local cur_ssh_port="22"
+    # shellcheck disable=SC2088
+    local cur_ssh_key="~/.ssh/id_ed25519"
+    local cur_fwd_alias="main-fwd"
+    local cur_fwd_ports="4001 8080 8025"
+    local cur_rdp_enabled="true"
+    local cur_rdp_user=""
+    local cur_rdp_port="3389"
+    local cur_t3_enabled="true"
+    local cur_t3_local_only="true"
+    local cur_t3_args="--connect --no-lan --yes"
+    local cur_redirect_domain=""
+    local cur_cf_account=""
+    local cur_cf_kv=""
+    local cur_cf_key="target_origin"
+
+    if [ -f "$config_path" ]; then
+        load_config "$config_path"
+        cur_alias="${HOST_ALIAS:-$cur_alias}"
+        cur_display="${HOST_DISPLAY_NAME:-$cur_display}"
+        cur_addr="${HOST_ADDRESS:-$cur_addr}"
+        cur_dns="${HOST_TAILSCALE_DNS:-$cur_dns}"
+        cur_ssh_user="${SSH_USER:-$cur_ssh_user}"
+        cur_ssh_port="${SSH_PORT:-$cur_ssh_port}"
+        cur_ssh_key="${SSH_KEY_PATH:-$cur_ssh_key}"
+        cur_fwd_alias="${SSH_FORWARD_ALIAS:-$cur_fwd_alias}"
+        cur_fwd_ports="${SSH_LOCAL_FORWARDS:-$cur_fwd_ports}"
+        cur_rdp_enabled="${RDP_ENABLED:-$cur_rdp_enabled}"
+        cur_rdp_user="${RDP_USER:-$cur_ssh_user}"
+        cur_rdp_port="${RDP_PORT:-$cur_rdp_port}"
+        cur_t3_enabled="${T3_ENABLED:-$cur_t3_enabled}"
+        cur_t3_local_only="${T3_LOCAL_ONLY:-$cur_t3_local_only}"
+        cur_t3_args="${T3_UP_ARGS:-$cur_t3_args}"
+        cur_redirect_domain="${REDIRECT_DOMAIN:-$cur_redirect_domain}"
+        cur_cf_account="${CLOUDFLARE_ACCOUNT_ID:-$cur_cf_account}"
+        cur_cf_kv="${CLOUDFLARE_KV_NAMESPACE_ID:-$cur_cf_kv}"
+        cur_cf_key="${CLOUDFLARE_KV_KEY:-$cur_cf_key}"
+    fi
+
+    if [ -z "$cur_addr" ]; then
+        cur_addr="$(get_tailscale_ipv4)"
+        [ -z "$cur_addr" ] && cur_addr="100.64.0.10"
+    fi
+    if [ -z "$cur_dns" ] && command -v tailscale >/dev/null 2>&1; then
+        cur_dns="$(python3 - <<'PY' 2>/dev/null || true
+import json, subprocess
+out = subprocess.check_output(["tailscale", "status", "--json"], text=True, stderr=subprocess.DEVNULL)
+dns = (json.loads(out).get("Self") or {}).get("DNSName", "").rstrip(".")
+print(dns)
+PY
+)"
+    fi
+    [ -z "$cur_dns" ] && cur_dns="my-host.tailnet.ts.net"
+    [ -z "$cur_rdp_user" ] && cur_rdp_user="$cur_ssh_user"
+
+    log_info "Configuring remote-computer ($config_path)"
+    local v_alias v_display v_addr v_dns v_ssh_user v_ssh_port v_fwd_alias v_fwd_ports
+    local v_rdp_enabled v_rdp_user v_rdp_port v_t3_enabled v_t3_args
+    local v_redirect_domain v_cf_account v_cf_kv
+
+    v_alias="$(prompt_value "Host SSH alias" "$cur_alias" "$non_interactive")"
+    v_display="$(prompt_value "Host display name" "$cur_display" "$non_interactive")"
+    v_addr="$(prompt_value "Host Tailscale IPv4 or MagicDNS" "$cur_addr" "$non_interactive")"
+    v_dns="$(prompt_value "Host Tailscale MagicDNS (for HTTPS)" "$cur_dns" "$non_interactive")"
+    v_ssh_user="$(prompt_value "SSH username on host" "$cur_ssh_user" "$non_interactive")"
+    v_ssh_port="$(prompt_value "SSH port" "$cur_ssh_port" "$non_interactive")"
+    v_fwd_alias="$(prompt_value "SSH port-forward alias (blank to omit)" "$cur_fwd_alias" "$non_interactive")"
+    v_fwd_ports="$(prompt_value "SSH local forward ports" "$cur_fwd_ports" "$non_interactive")"
+    v_rdp_enabled="$(prompt_value "Enable Remote Desktop (true/false)" "$cur_rdp_enabled" "$non_interactive")"
+    v_rdp_user="$(prompt_value "RDP username on host" "${cur_rdp_user:-$v_ssh_user}" "$non_interactive")"
+    v_rdp_port="$(prompt_value "RDP port" "$cur_rdp_port" "$non_interactive")"
+    v_t3_enabled="$(prompt_value "Enable T3 Code (true/false)" "$cur_t3_enabled" "$non_interactive")"
+    v_t3_args="$(prompt_value "T3 Code 't3 up' arguments" "$cur_t3_args" "$non_interactive")"
+    v_redirect_domain="$(prompt_value "Optional Cloudflare redirect domain (blank to skip)" "$cur_redirect_domain" "$non_interactive")"
+    v_cf_account="$(prompt_value "Optional Cloudflare Account ID (blank to skip)" "$cur_cf_account" "$non_interactive")"
+    v_cf_kv="$(prompt_value "Optional Cloudflare KV Namespace ID (blank to skip)" "$cur_cf_kv" "$non_interactive")"
+
+    if [ "$DRY_RUN" = "true" ]; then
+        log_dry "Would write $config_path with chmod 600 (HOST_ALIAS=$v_alias, HOST_ADDRESS=$v_addr)"
+        return 0
+    fi
+
+    local parent_dir tmp_cfg
+    parent_dir="$(dirname "$config_path")"
+    mkdir -p "$parent_dir"
+
+    (
+        umask 077
+        tmp_cfg="$(mktemp "${parent_dir}/.config.env.XXXXXX")"
+        cat > "$tmp_cfg" <<EOF
+# Remote Computer Toolkit Configuration (generated by remote-computer init)
+# Never commit this file or store passwords/API tokens here.
+
+HOST_ALIAS="${v_alias}"
+HOST_DISPLAY_NAME="${v_display}"
+HOST_ADDRESS="${v_addr}"
+HOST_TAILSCALE_DNS="${v_dns}"
+
+SSH_USER="${v_ssh_user}"
+SSH_PORT="${v_ssh_port}"
+SSH_KEY_PATH="${cur_ssh_key}"
+SSH_FORWARD_ALIAS="${v_fwd_alias}"
+SSH_LOCAL_FORWARDS="${v_fwd_ports}"
+SSH_SERVER_ALIVE_INTERVAL="60"
+SSH_SERVER_ALIVE_COUNT_MAX="3"
+
+RDP_ENABLED="${v_rdp_enabled}"
+RDP_PORT="${v_rdp_port}"
+RDP_USER="${v_rdp_user}"
+RDP_SCREEN_MODE="2"
+RDP_MULTIMON="1"
+RDP_DYNAMIC_RESOLUTION="1"
+RDP_WIDTH="1600"
+RDP_HEIGHT="900"
+RDP_VIEW_ONLY="false"
+RDP_ENABLE_NLA="1"
+RDP_AUTH_LEVEL="0"
+RDP_AUDIO_MODE="0"
+RDP_AUDIO_CAPTURE="1"
+RDP_REDIRECT_CLIPBOARD="1"
+
+T3_ENABLED="${v_t3_enabled}"
+T3_LOCAL_ONLY="${cur_t3_local_only}"
+T3_UP_ARGS="${v_t3_args}"
+T3_TAILSCALE_SERVE_PORT="443"
+
+REDIRECT_DOMAIN="${v_redirect_domain}"
+CLOUDFLARE_ACCOUNT_ID="${v_cf_account}"
+CLOUDFLARE_KV_NAMESPACE_ID="${v_cf_kv}"
+CLOUDFLARE_KV_KEY="${cur_cf_key}"
+EOF
+        chmod 600 "$tmp_cfg"
+        mv "$tmp_cfg" "$config_path"
+        chmod 600 "$config_path"
+    )
+
+    log_ok "Wrote $config_path with strict permissions (chmod 600)."
+}
+
+cmd_ssh() {
+    local config_path="$DEFAULT_CONFIG_PATH"
+    local use_forward=false
+    local extra_args=()
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --config)
+                config_path="$2"
+                shift 2
+                ;;
+            --dry-run)
+                DRY_RUN=true
+                shift
+                ;;
+            forward)
+                use_forward=true
+                shift
+                ;;
+            -h|--help)
+                printf 'Usage: remote-computer ssh [forward] [--config <path>] [--dry-run] [ssh args...]\n'
+                return 0
+                ;;
+            *)
+                extra_args+=("$1")
+                shift
+                ;;
+        esac
+    done
+
+    load_config "$config_path"
+    local target="$HOST_ALIAS"
+    if [ "$use_forward" = "true" ]; then
+        if [ -z "${SSH_FORWARD_ALIAS:-}" ]; then
+            log_err "SSH_FORWARD_ALIAS is not set in $config_path."
+            return 1
+        fi
+        target="$SSH_FORWARD_ALIAS"
+    fi
+
+    if [ "${#extra_args[@]}" -gt 0 ]; then
+        run_cmd ssh "$target" "${extra_args[@]}"
+    else
+        run_cmd ssh "$target"
+    fi
+}
+
+cmd_web() {
+    local config_path="$DEFAULT_CONFIG_PATH"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --config)
+                config_path="$2"
+                shift 2
+                ;;
+            --dry-run)
+                DRY_RUN=true
+                shift
+                ;;
+            -h|--help)
+                printf 'Usage: remote-computer web [--config <path>] [--dry-run]\n'
+                return 0
+                ;;
+            *)
+                log_err "Unknown option for web: $1"
+                return 1
+                ;;
+        esac
+    done
+
+    load_config "$config_path"
+    local web_url os
+    web_url="$(get_t3_web_url)"
+    if [ -z "$web_url" ]; then
+        log_err "No REDIRECT_DOMAIN, HOST_TAILSCALE_DNS, or HOST_ADDRESS configured in $config_path."
+        return 1
+    fi
+
+    os="$(detect_os)"
+    if [ "$os" = "macos" ]; then
+        run_cmd open "$web_url"
+    elif command -v xdg-open >/dev/null 2>&1; then
+        run_cmd xdg-open "$web_url"
+    else
+        log_info "Open in your browser: $web_url"
+    fi
+}
+
+cmd_check() {
+    local mode="auto"
+    local config_path="$DEFAULT_CONFIG_PATH"
+    local pass_args=()
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --host)
+                mode="host"
+                shift
+                ;;
+            --client)
+                mode="client"
+                shift
+                ;;
+            --config)
+                config_path="$2"
+                pass_args+=(--config "$2")
+                shift 2
+                ;;
+            -h|--help)
+                printf 'Usage: remote-computer check [--host|--client] [--config <path>]\n'
+                return 0
+                ;;
+            *)
+                pass_args+=("$1")
+                shift
+                ;;
+        esac
+    done
+
+    if ! args_have_config "${pass_args[@]+"${pass_args[@]}"}"; then
+        pass_args=(--config "$config_path" "${pass_args[@]+"${pass_args[@]}"}")
+    fi
+
+    if [ "$mode" = "auto" ]; then
+        load_config "$config_path"
+        local local_ts_ip local_ts_dns
+        local_ts_ip="$(get_tailscale_ipv4)"
+        local_ts_dns=""
+        if command -v tailscale >/dev/null 2>&1; then
+            local_ts_dns="$(python3 - <<'PY' 2>/dev/null || true
+import json, subprocess
+out = subprocess.check_output(["tailscale", "status", "--json"], text=True, stderr=subprocess.DEVNULL)
+print((json.loads(out).get("Self") or {}).get("DNSName", "").rstrip("."))
+PY
+)"
+        fi
+        if { [ -n "$local_ts_ip" ] && [ "$local_ts_ip" = "$HOST_ADDRESS" ]; } || \
+           { [ -n "$local_ts_dns" ] && [ -n "$HOST_TAILSCALE_DNS" ] && [ "$local_ts_dns" = "$HOST_TAILSCALE_DNS" ]; }; then
+            mode="host"
+        else
+            mode="client"
+        fi
+        log_info "Auto-detected check mode: $mode (use --host or --client to override)"
+    fi
+
+    if [ "$mode" = "host" ]; then
+        exec "$REPO_DIR/setup-host.sh" --check "${pass_args[@]}"
+    else
+        exec "$REPO_DIR/setup-client.sh" --check "${pass_args[@]}"
+    fi
+}
+
+cmd_update() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --dry-run)
+                DRY_RUN=true
+                shift
+                ;;
+            -h|--help)
+                printf 'Usage: remote-computer update [--dry-run]\n'
+                return 0
+                ;;
+            *)
+                log_err "Unknown option for update: $1"
+                return 1
+                ;;
+        esac
+    done
+
+    if [ ! -d "$REPO_DIR/.git" ]; then
+        log_err "$REPO_DIR is not a git repository; re-run install.sh to update."
+        return 1
+    fi
+    run_cmd git -C "$REPO_DIR" pull --ff-only
+}
+
+# Parse optional global --config before subcommand
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --config)
+            DEFAULT_CONFIG_PATH="$2"
+            shift 2
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+SUBCMD="${1:-help}"
+if [ $# -gt 0 ]; then
+    shift
+fi
+
+case "$SUBCMD" in
+    init)
+        cmd_init "$@"
+        ;;
+    host)
+        if args_have_config "$@"; then
+            exec "$REPO_DIR/setup-host.sh" "$@"
+        else
+            exec "$REPO_DIR/setup-host.sh" --config "$DEFAULT_CONFIG_PATH" "$@"
+        fi
+        ;;
+    client)
+        if args_have_config "$@"; then
+            exec "$REPO_DIR/setup-client.sh" "$@"
+        else
+            exec "$REPO_DIR/setup-client.sh" --config "$DEFAULT_CONFIG_PATH" "$@"
+        fi
+        ;;
+    pair)
+        if args_have_config "$@"; then
+            exec "$REPO_DIR/scripts/pair-t3.sh" "$@"
+        else
+            exec "$REPO_DIR/scripts/pair-t3.sh" --config "$DEFAULT_CONFIG_PATH" "$@"
+        fi
+        ;;
+    sync)
+        if args_have_config "$@"; then
+            exec "$REPO_DIR/scripts/sync-redirect.sh" "$@"
+        else
+            exec "$REPO_DIR/scripts/sync-redirect.sh" --config "$DEFAULT_CONFIG_PATH" "$@"
+        fi
+        ;;
+    rdp)
+        if args_have_config "$@"; then
+            exec "$REPO_DIR/scripts/rdp-connect.sh" "$@"
+        else
+            exec "$REPO_DIR/scripts/rdp-connect.sh" --config "$DEFAULT_CONFIG_PATH" "$@"
+        fi
+        ;;
+    ssh)
+        cmd_ssh "$@"
+        ;;
+    web)
+        cmd_web "$@"
+        ;;
+    check)
+        cmd_check "$@"
+        ;;
+    harden)
+        if args_have_config "$@"; then
+            exec "$REPO_DIR/setup-host.sh" --harden "$@"
+        else
+            exec "$REPO_DIR/setup-host.sh" --config "$DEFAULT_CONFIG_PATH" --harden "$@"
+        fi
+        ;;
+    update)
+        cmd_update "$@"
+        ;;
+    help|-h|--help)
+        usage
+        ;;
+    *)
+        log_err "Unknown command: $SUBCMD"
+        usage
+        exit 1
+        ;;
+esac

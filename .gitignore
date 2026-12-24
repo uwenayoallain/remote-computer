@@ -1,0 +1,25 @@
+# Local machine configuration and secrets (never commit)
+config.env
+*.local.env
+.env
+.env.*
+!config.example.env
+*.token
+
+# Generated local artifacts
+*.rdp
+*.remmina
+*.url
+*.webloc
+*.desktop
+*.command
+generated/
+
+# Wrangler local config and state
+cloudflare/redirect-worker/wrangler.jsonc
+cloudflare/redirect-worker/.wrangler/
+cloudflare/redirect-worker/node_modules/
+
+# OS noise
+.DS_Store
+Thumbs.db
